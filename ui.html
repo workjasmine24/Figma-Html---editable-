@@ -1,0 +1,869 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: var(--figma-color-bg, #ffffff);
+    --bg2: var(--figma-color-bg-secondary, #f5f5f5);
+    --text: var(--figma-color-text, #1e1e1e);
+    --muted: var(--figma-color-text-secondary, #6b6b6b);
+    --border: var(--figma-color-border, #e3e3e3);
+    --brand: var(--figma-color-bg-brand, #0d99ff);
+    --onbrand: var(--figma-color-text-onbrand, #ffffff);
+    --danger: var(--figma-color-text-danger, #e03e1a);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 12px/1.45 Inter, system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  main { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+  h1 { font-size: 14px; margin: 0; font-weight: 600; }
+  p.lead { margin: 2px 0 0; color: var(--muted); }
+  .drop {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    border: 1.5px dashed var(--border); border-radius: 8px; padding: 22px 12px; text-align: center;
+    cursor: pointer; background: var(--bg2); transition: border-color .15s;
+  }
+  .drop.over, .drop:hover { border-color: var(--brand); }
+  .drop strong { font-size: 13px; }
+  .drop span { color: var(--muted); }
+  .drop input { display: none; }
+  ul.files { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 110px; overflow: auto; }
+  ul.files li { display: flex; justify-content: space-between; gap: 8px; padding: 4px 8px; border-radius: 4px; background: var(--bg2); }
+  ul.files li .kind { color: var(--muted); flex-shrink: 0; }
+  ul.files li.main { font-weight: 600; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  label.field { display: flex; flex-direction: column; gap: 4px; flex: 1; color: var(--muted); }
+  select, input[type=number] {
+    font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px; width: 100%;
+  }
+  label.check { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+  label.check small { display: block; color: var(--muted); }
+  button {
+    font: inherit; font-weight: 600; border: 0; border-radius: 6px; padding: 9px 12px; cursor: pointer;
+    background: var(--brand); color: var(--onbrand);
+  }
+  button:disabled { opacity: .45; cursor: default; }
+  .status { min-height: 18px; color: var(--muted); }
+  .status.error { color: var(--danger); }
+  .warn { color: var(--muted); background: var(--bg2); border-radius: 6px; padding: 8px; }
+  .bar { height: 4px; border-radius: 2px; background: var(--bg2); overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--brand); transition: width .2s; }
+  #stage { position: fixed; left: -100000px; top: 0; border: 0; visibility: visible; }
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>HTML → Figma</h1>
+    <p class="lead">Upload an HTML file and get editable frames, text and images.</p>
+  </div>
+
+  <label class="drop" id="drop">
+    <input type="file" id="file" multiple>
+    <strong>Drop an HTML file here</strong>
+    <span>or click to browse. Add its CSS, images and fonts too.</span>
+  </label>
+
+  <ul class="files" id="files"></ul>
+  <div class="warn" id="missing" hidden></div>
+
+  <div class="row">
+    <label class="field">Viewport
+      <select id="preset">
+        <option value="1440">Desktop (1440)</option>
+        <option value="1280">Laptop (1280)</option>
+        <option value="768">Tablet (768)</option>
+        <option value="390">Mobile (390)</option>
+        <option value="custom">Custom</option>
+      </select>
+    </label>
+    <label class="field" style="max-width:96px">Width
+      <input type="number" id="width" value="1440" min="200" max="4000">
+    </label>
+  </div>
+
+  <label class="check"><input type="checkbox" id="scripts" checked>
+    <span>Run page scripts<small>Needed for pages built with JavaScript. Turn off for static HTML.</small></span>
+  </label>
+  <label class="check"><input type="checkbox" id="simplify" checked>
+    <span>Simplify layers<small>Drops empty wrapper divs so the layer tree stays tidy.</small></span>
+  </label>
+
+  <button id="convert" disabled>Convert to Figma</button>
+  <div class="bar" id="bar" hidden><div></div></div>
+  <div class="status" id="status"></div>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  const IN_FIGMA = window.parent !== window;
+  const $ = function (id) { return document.getElementById(id); };
+
+  // ------------------------------------------------------------ UI wiring
+
+  let htmlFile = null;   // { name, text }
+  let assets = new Map(); // lowercase basename -> data URL
+  let assetList = [];
+
+  const drop = $('drop');
+  $('file').addEventListener('change', function (e) { handleFiles(e.target.files); e.target.value = ''; });
+  drop.addEventListener('dragover', function (e) { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', function () { drop.classList.remove('over'); });
+  drop.addEventListener('drop', function (e) { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); });
+
+  $('preset').addEventListener('change', function () {
+    if (this.value !== 'custom') $('width').value = this.value;
+    else $('width').focus();
+  });
+  $('width').addEventListener('input', function () {
+    const match = Array.from($('preset').options).some(function (o) { return o.value === $('width').value; });
+    $('preset').value = match ? $('width').value : 'custom';
+  });
+
+  $('convert').addEventListener('click', function () {
+    if (!htmlFile) return;
+    convert(htmlFile.text, htmlFile.name).catch(function (e) { setStatus(String(e && e.message || e), true); busy(false); });
+  });
+
+  function setStatus(text, isError) {
+    $('status').textContent = text;
+    $('status').classList.toggle('error', !!isError);
+  }
+  function setBar(fraction) {
+    $('bar').hidden = fraction == null;
+    $('bar').firstElementChild.style.width = Math.round((fraction || 0) * 100) + '%';
+  }
+  function busy(on) { $('convert').disabled = on || !htmlFile; }
+
+  function readAs(file, kind) {
+    return new Promise(function (resolve, reject) {
+      const r = new FileReader();
+      r.onload = function () { resolve(r.result); };
+      r.onerror = function () { reject(r.error); };
+      if (kind === 'text') r.readAsText(file); else r.readAsDataURL(file);
+    });
+  }
+
+  const MIME = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+    svg: 'image/svg+xml', avif: 'image/avif', ico: 'image/x-icon', bmp: 'image/bmp',
+    woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf',
+    css: 'text/css', js: 'text/javascript', json: 'application/json',
+  };
+  function ext(name) { const m = /\.([a-z0-9]+)$/i.exec(name); return m ? m[1].toLowerCase() : ''; }
+
+  async function handleFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const html = files.find(function (f) { return /^html?$/.test(ext(f.name)); });
+    if (html) htmlFile = { name: html.name.replace(/\.html?$/i, ''), text: await readAs(html, 'text') };
+
+    const others = files.filter(function (f) { return f !== html; });
+    // Binary assets first, so CSS files can reference them.
+    for (const f of others) {
+      const e = ext(f.name);
+      if (e === 'css' || e === 'js') continue;
+      let url = await readAs(f, 'data');
+      if (MIME[e]) url = url.replace(/^data:[^;,]*/, 'data:' + MIME[e]);
+      assets.set(f.name.toLowerCase(), url);
+      assetList.push({ name: f.name, kind: e || 'file' });
+    }
+    for (const f of others) {
+      const e = ext(f.name);
+      if (e !== 'css' && e !== 'js') continue;
+      let text = await readAs(f, 'text');
+      if (e === 'css') text = rewriteRefs(text, null);
+      assets.set(f.name.toLowerCase(), 'data:' + MIME[e] + ';charset=utf-8,' + encodeURIComponent(text));
+      assetList.push({ name: f.name, kind: e });
+    }
+    renderFiles();
+  }
+
+  function renderFiles() {
+    const ul = $('files');
+    ul.innerHTML = '';
+    if (htmlFile) addLi(ul, htmlFile.name + '.html', 'page', true);
+    for (const a of assetList) addLi(ul, a.name, a.kind, false);
+    const missing = htmlFile ? findMissing(htmlFile.text) : [];
+    $('missing').hidden = !missing.length;
+    $('missing').textContent = missing.length
+      ? 'Not found locally (add these files to include them): ' + missing.slice(0, 8).join(', ') + (missing.length > 8 ? ' …' : '')
+      : '';
+    busy(false);
+    setStatus(htmlFile ? 'Ready.' : 'Add an .html file to start.');
+  }
+  function addLi(ul, name, kind, main) {
+    const li = document.createElement('li');
+    if (main) li.className = 'main';
+    const n = document.createElement('span'); n.textContent = name;
+    const k = document.createElement('span'); k.className = 'kind'; k.textContent = kind;
+    li.append(n, k);
+    ul.appendChild(li);
+  }
+
+  // Point relative src/href/url() references at uploaded files.
+  const REF_RE = /(\b(?:src|href|poster|data-src)\s*=\s*["']|url\(\s*["']?)([^"')\s>]+)/gi;
+  function isExternal(ref) { return /^(data:|https?:|blob:|#|mailto:|tel:|javascript:|about:)/i.test(ref); }
+  function basename(ref) {
+    try { return decodeURIComponent(ref.split(/[?#]/)[0].split('/').pop()).toLowerCase(); }
+    catch (e) { return ref.split(/[?#]/)[0].split('/').pop().toLowerCase(); }
+  }
+  function rewriteRefs(text, missing) {
+    return text.replace(REF_RE, function (m, pre, ref) {
+      if (ref.indexOf('//') === 0) return pre + 'https:' + ref;
+      if (isExternal(ref)) return m;
+      const hit = assets.get(basename(ref));
+      if (hit) return pre + hit;
+      if (missing && /\.(png|jpe?g|gif|webp|svg|avif|css|woff2?|ttf|otf|js)$/i.test(ref.split(/[?#]/)[0])) missing.add(ref);
+      return m;
+    });
+  }
+  function findMissing(text) { const s = new Set(); rewriteRefs(text, s); return Array.from(s); }
+
+  // ---------------------------------------------------------- rendering
+
+  function renderInFrame(html, width, runScripts) {
+    return new Promise(function (resolve, reject) {
+      const old = $('stage');
+      if (old) old.remove();
+      const frame = document.createElement('iframe');
+      frame.id = 'stage';
+      frame.setAttribute('sandbox', runScripts ? 'allow-same-origin allow-scripts' : 'allow-same-origin');
+      frame.style.width = width + 'px';
+      frame.style.height = '900px';
+      let settled = false;
+      const timer = setTimeout(function () { if (!settled) { settled = true; resolve(frame); } }, 15000);
+      frame.onload = function () { if (!settled) { settled = true; clearTimeout(timer); resolve(frame); } };
+      frame.onerror = function (e) { if (!settled) { settled = true; clearTimeout(timer); reject(e); } };
+      document.body.appendChild(frame);
+      frame.srcdoc = html;
+    });
+  }
+
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  async function settle(frame) {
+    const doc = frame.contentDocument;
+    if (!doc) throw new Error('Could not read the rendered page.');
+    doc.querySelectorAll('img[loading="lazy"]').forEach(function (img) { img.loading = 'eager'; });
+    const imgs = Array.from(doc.images).filter(function (i) { return !i.complete; });
+    await Promise.race([
+      Promise.all(imgs.map(function (i) { return new Promise(function (r) { i.addEventListener('load', r, { once: true }); i.addEventListener('error', r, { once: true }); }); })),
+      wait(8000),
+    ]);
+    try { await Promise.race([doc.fonts.ready, wait(5000)]); } catch (e) { /* ignore */ }
+    await wait(400); // let late scripts / layout finish
+    (doc.scrollingElement || doc.documentElement).scrollTop = 0;
+  }
+
+  // ---------------------------------------------------------- colours
+
+  const colorCanvas = document.createElement('canvas');
+  colorCanvas.width = colorCanvas.height = 1;
+  const colorCtx = colorCanvas.getContext('2d', { willReadFrequently: true });
+  const colorCache = new Map();
+
+  function parseColor(str) {
+    if (!str || str === 'transparent' || str === 'none') return null;
+    if (colorCache.has(str)) return colorCache.get(str);
+    let out = null;
+    const m = /^rgba?\(([^)]+)\)$/.exec(str.trim());
+    if (m) {
+      const p = m[1].split(/[\s,\/]+/).filter(Boolean);
+      const a = p[3] == null ? 1 : (p[3].slice(-1) === '%' ? parseFloat(p[3]) / 100 : parseFloat(p[3]));
+      out = { r: parseFloat(p[0]) / 255, g: parseFloat(p[1]) / 255, b: parseFloat(p[2]) / 255, a: isNaN(a) ? 1 : a };
+    } else {
+      // oklch(), color(), lab() … let the canvas convert it.
+      colorCtx.clearRect(0, 0, 1, 1);
+      colorCtx.fillStyle = '#000';
+      colorCtx.fillStyle = str;
+      colorCtx.fillRect(0, 0, 1, 1);
+      const d = colorCtx.getImageData(0, 0, 1, 1).data;
+      out = { r: d[0] / 255, g: d[1] / 255, b: d[2] / 255, a: d[3] / 255 };
+    }
+    if (out && out.a <= 0) out = null;
+    colorCache.set(str, out);
+    return out;
+  }
+
+  // ---------------------------------------------------------- css helpers
+
+  function splitTopLevel(str, sep) {
+    const out = [];
+    let depth = 0, quote = null, cur = '';
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (quote) { if (ch === quote && str[i - 1] !== '\\') quote = null; cur += ch; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      if (ch === sep && depth === 0) { out.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+
+  const DIRECTIONS = {
+    'to top': 0, 'to right': 90, 'to bottom': 180, 'to left': 270,
+    'to top right': 45, 'to right top': 45, 'to bottom right': 135, 'to right bottom': 135,
+    'to bottom left': 225, 'to left bottom': 225, 'to top left': 315, 'to left top': 315,
+  };
+  const COLOR_RE = /(rgba?\([^)]*\)|oklch\([^)]*\)|oklab\([^)]*\)|lab\([^)]*\)|lch\([^)]*\)|hsla?\([^)]*\)|color\([^)]*\)|#[0-9a-f]{3,8}\b|\btransparent\b)/i;
+
+  function parseGradient(layer, w) {
+    const radial = /^(repeating-)?radial-gradient/.test(layer);
+    const inner = layer.slice(layer.indexOf('(') + 1, layer.lastIndexOf(')'));
+    const parts = splitTopLevel(inner, ',');
+    let angle = 180;
+    if (parts.length && !COLOR_RE.test(parts[0])) {
+      const first = parts.shift().trim();
+      if (!radial) {
+        if (DIRECTIONS[first] != null) angle = DIRECTIONS[first];
+        else if (/deg$/.test(first)) angle = parseFloat(first);
+        else if (/turn$/.test(first)) angle = parseFloat(first) * 360;
+        else if (/rad$/.test(first)) angle = parseFloat(first) * 180 / Math.PI;
+      }
+    }
+    const stops = [];
+    for (const p of parts) {
+      const cm = COLOR_RE.exec(p);
+      if (!cm) continue;
+      const c = cm[1].toLowerCase() === 'transparent' ? { r: 0, g: 0, b: 0, a: 0 } : (parseColor(cm[1]) || { r: 0, g: 0, b: 0, a: 0 });
+      const rest = p.replace(cm[1], '');
+      const pm = /(-?[\d.]+)(%|px)?/.exec(rest);
+      let pos = null;
+      if (pm) pos = pm[2] === 'px' ? parseFloat(pm[1]) / Math.max(1, w) : parseFloat(pm[1]) / 100;
+      stops.push({ color: c, position: pos });
+    }
+    if (stops.length < 2) return null;
+    // Fill in missing positions evenly and keep them increasing.
+    if (stops[0].position == null) stops[0].position = 0;
+    if (stops[stops.length - 1].position == null) stops[stops.length - 1].position = 1;
+    for (let i = 1; i < stops.length - 1; i++) {
+      if (stops[i].position != null) continue;
+      let j = i; while (stops[j].position == null) j++;
+      const a = stops[i - 1].position, b = stops[j].position;
+      for (let k = i; k < j; k++) stops[k].position = a + (b - a) * (k - i + 1) / (j - i + 1);
+    }
+    for (let i = 1; i < stops.length; i++) stops[i].position = Math.max(stops[i].position, stops[i - 1].position);
+
+    if (radial) return { type: 'GRADIENT_RADIAL', transform: [[1, 0, 0], [0, 1, 0]], stops: stops };
+    const t = (angle - 90) * Math.PI / 180;
+    const c = Math.cos(t), s = Math.sin(t);
+    return {
+      type: 'GRADIENT_LINEAR',
+      transform: [[c, s, 0.5 - 0.5 * c - 0.5 * s], [-s, c, 0.5 + 0.5 * s - 0.5 * c]],
+      stops: stops,
+    };
+  }
+
+  function parseShadows(str) {
+    if (!str || str === 'none') return [];
+    const out = [];
+    for (const part of splitTopLevel(str, ',')) {
+      const cm = COLOR_RE.exec(part);
+      const color = cm ? parseColor(cm[1]) : { r: 0, g: 0, b: 0, a: 1 };
+      if (!color) continue;
+      const rest = cm ? part.replace(cm[1], '') : part;
+      const nums = (rest.match(/-?[\d.]+(px)?/g) || []).map(parseFloat);
+      if (nums.length < 2) continue;
+      out.push({
+        type: /\binset\b/.test(rest) ? 'INNER_SHADOW' : 'DROP_SHADOW',
+        color: color, x: nums[0], y: nums[1], blur: nums[2] || 0, spread: nums[3] || 0,
+      });
+    }
+    return out.reverse(); // CSS lists top-most first
+  }
+
+  function px(v) { return parseFloat(v) || 0; }
+
+  function radiusValue(v, w, h) {
+    const first = String(v).split(' ')[0];
+    let r = first.slice(-1) === '%' ? parseFloat(first) / 100 * Math.min(w, h) : parseFloat(first) || 0;
+    return Math.max(0, Math.min(r, Math.min(w, h) / 2));
+  }
+
+  // --------------------------------------------------------- extraction
+
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'HEAD', 'META', 'LINK', 'NOSCRIPT', 'TEMPLATE', 'TITLE', 'BASE']);
+  const REPLACED = new Set(['IMG', 'SVG', 'VIDEO', 'CANVAS', 'IFRAME', 'INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'OBJECT', 'EMBED', 'PICTURE', 'AUDIO']);
+  const ALIGN = { center: 'CENTER', right: 'RIGHT', end: 'RIGHT', justify: 'JUSTIFIED', '-webkit-center': 'CENTER' };
+  const CASE = { uppercase: 'UPPER', lowercase: 'LOWER', capitalize: 'TITLE' };
+
+  function extract(doc, opts) {
+    const win = doc.defaultView;
+    const cs = function (el, pseudo) { return win.getComputedStyle(el, pseudo || null); };
+    const images = [];
+    const imageIndex = new Map();
+    const sx = win.scrollX, sy = win.scrollY;
+
+    function imageRef(src) {
+      if (!src) return -1;
+      if (!imageIndex.has(src)) { imageIndex.set(src, images.length); images.push(src); }
+      return imageIndex.get(src);
+    }
+
+    function box(el) {
+      const r = el.getBoundingClientRect();
+      return { x: r.left + sx, y: r.top + sy, w: r.width, h: r.height };
+    }
+
+    function contentBox(b, s) {
+      const l = px(s.borderLeftWidth) + px(s.paddingLeft);
+      const r = px(s.borderRightWidth) + px(s.paddingRight);
+      const t = px(s.borderTopWidth) + px(s.paddingTop);
+      const bt = px(s.borderBottomWidth) + px(s.paddingBottom);
+      return { x: b.x + l, y: b.y + t, w: Math.max(0, b.w - l - r), h: Math.max(0, b.h - t - bt) };
+    }
+
+    function hasBox(s) {
+      return !!parseColor(s.backgroundColor) || s.backgroundImage !== 'none' || s.boxShadow !== 'none' ||
+        px(s.borderTopWidth) + px(s.borderRightWidth) + px(s.borderBottomWidth) + px(s.borderLeftWidth) > 0;
+    }
+
+    function textStyle(s) {
+      const c = parseColor(s.color) || { r: 0, g: 0, b: 0, a: 1 };
+      const deco = s.textDecorationLine || s.textDecoration || '';
+      return {
+        family: s.fontFamily,
+        weight: parseInt(s.fontWeight, 10) || (s.fontWeight === 'bold' ? 700 : 400),
+        italic: s.fontStyle !== 'normal',
+        size: px(s.fontSize) || 16,
+        color: c,
+        lineHeight: s.lineHeight === 'normal' ? null : px(s.lineHeight) || null,
+        letterSpacing: s.letterSpacing === 'normal' ? 0 : px(s.letterSpacing),
+        decoration: deco.indexOf('underline') !== -1 ? 'UNDERLINE' : deco.indexOf('line-through') !== -1 ? 'STRIKETHROUGH' : 'NONE',
+        textCase: CASE[s.textTransform] || 'ORIGINAL',
+      };
+    }
+
+    function isPre(ws) { return /^pre|break-spaces/.test(ws); }
+    function collapse(text, ws) {
+      if (isPre(ws)) return ws === 'pre-line' ? text.replace(/[ \t]+/g, ' ') : text;
+      return text.replace(/[ \t\n\r\f]+/g, ' ');
+    }
+
+    // Does el hold only text and plain inline elements (spans, links, em…)?
+    function inlineOnly(el) {
+      let hasText = false;
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3) { if (/\S/.test(n.data)) hasText = true; continue; }
+        if (n.nodeType !== 1) continue;
+        const tag = n.tagName.toUpperCase();
+        if (tag === 'BR' || SKIP_TAGS.has(tag)) continue;
+        const s = cs(n);
+        if (s.display === 'none') continue;
+        if (s.display !== 'inline' || REPLACED.has(tag) || hasBox(s) || s.position === 'absolute' || s.position === 'fixed') return { ok: false };
+        // Horizontal margins/padding create gaps a single text layer can't reproduce.
+        if (px(s.marginLeft) + px(s.marginRight) + px(s.paddingLeft) + px(s.paddingRight) > 1) return { ok: false };
+        const r = inlineOnly(n);
+        if (!r.ok) return r;
+        if (r.hasText) hasText = true;
+      }
+      return { ok: true, hasText: hasText };
+    }
+
+    function gatherRuns(el, out) {
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3) {
+          const s = cs(n.parentElement);
+          out.push({ text: collapse(n.data, s.whiteSpace), pre: isPre(s.whiteSpace), style: textStyle(s) });
+        } else if (n.nodeType === 1) {
+          const tag = n.tagName.toUpperCase();
+          if (SKIP_TAGS.has(tag)) continue;
+          const s = cs(n);
+          if (s.display === 'none') continue;
+          if (tag === 'BR') out.push({ text: '\n', pre: true, style: textStyle(s) });
+          else gatherRuns(n, out);
+        }
+      }
+      return out;
+    }
+
+    function buildSegments(runs) {
+      let chars = '';
+      const segs = [];
+      const trimEnd = function () {
+        while (chars.slice(-1) === ' ' && segs.length) {
+          chars = chars.slice(0, -1);
+          const last = segs[segs.length - 1];
+          last.end--;
+          if (last.end <= last.start) segs.pop();
+        }
+      };
+      for (const run of runs) {
+        let t = run.text;
+        if (!run.pre && t[0] === ' ' && (chars === '' || /[ \n]$/.test(chars))) t = t.slice(1);
+        if (t === '\n') trimEnd();
+        if (!t) continue;
+        const prev = segs[segs.length - 1];
+        if (prev && JSON.stringify(prev.style) === JSON.stringify(run.style)) {
+          prev.end += t.length;
+        } else {
+          segs.push({ start: chars.length, end: chars.length + t.length, style: run.style });
+        }
+        chars += t;
+      }
+      trimEnd();
+      return {
+        chars: chars,
+        segments: segs.map(function (s) { return Object.assign({ start: s.start, end: s.end }, s.style); }),
+      };
+    }
+
+    function textNodeFor(chars, segments, rangeRect, content, align, lh) {
+      if (!chars.trim() || rangeRect.width === 0) return null;
+      const singleLine = rangeRect.height < lh * 1.6 && chars.indexOf('\n') === -1;
+      const r = { x: rangeRect.left + sx, y: rangeRect.top + sy, w: rangeRect.width, h: rangeRect.height };
+      const frame = singleLine || !content ? r : { x: content.x, y: r.y, w: content.w, h: r.h };
+      return Object.assign({ type: 'text', characters: chars, segments: segments, align: align, singleLine: singleLine }, frame);
+    }
+
+    function lineHeightOf(st) { return st.lineHeight || st.size * 1.25; }
+
+    function blockText(el, s, b) {
+      const built = buildSegments(gatherRuns(el, []));
+      if (!built.chars) return null;
+      const range = doc.createRange();
+      range.selectNodeContents(el);
+      const st = textStyle(s);
+      return textNodeFor(built.chars, built.segments, range.getBoundingClientRect(), contentBox(b, s), ALIGN[s.textAlign] || 'LEFT', lineHeightOf(st));
+    }
+
+    function looseText(node) {
+      const s = cs(node.parentElement);
+      let t = collapse(node.data, s.whiteSpace);
+      if (!isPre(s.whiteSpace)) t = t.trim();
+      if (!t) return null;
+      const range = doc.createRange();
+      range.selectNodeContents(node);
+      const st = textStyle(s);
+      const seg = Object.assign({ start: 0, end: t.length }, st);
+      return textNodeFor(t, [seg], range.getBoundingClientRect(), null, 'LEFT', lineHeightOf(st));
+    }
+
+    function fillsFor(s, b) {
+      const fills = [];
+      const bg = parseColor(s.backgroundColor);
+      if (bg) fills.push({ type: 'SOLID', color: bg });
+      if (s.backgroundImage && s.backgroundImage !== 'none') {
+        const layers = splitTopLevel(s.backgroundImage, ',').reverse(); // bottom layer first
+        const size = s.backgroundSize || '';
+        for (const layer of layers) {
+          const um = /^url\(\s*["']?([\s\S]*?)["']?\s*\)$/.exec(layer);
+          if (um) {
+            fills.push({ type: 'IMAGE', img: imageRef(um[1]), scaleMode: /contain/.test(size) ? 'FIT' : 'FILL' });
+          } else if (/gradient\(/.test(layer)) {
+            const g = parseGradient(layer, b.w);
+            if (g) fills.push(g);
+          }
+        }
+      }
+      return fills;
+    }
+
+    function side(s, name) {
+      const w = s['border' + name + 'Style'] === 'none' || s['border' + name + 'Style'] === 'hidden' ? 0 : px(s['border' + name + 'Width']);
+      const c = parseColor(s['border' + name + 'Color']);
+      return { w: c ? w : 0, color: c || { r: 0, g: 0, b: 0, a: 0 }, style: s['border' + name + 'Style'] };
+    }
+
+    function frameFor(el, s, b) {
+      const backdrop = s.backdropFilter || s.webkitBackdropFilter || '';
+      const bm = /blur\(([\d.]+)px\)/.exec(backdrop);
+      const effects = parseShadows(s.boxShadow);
+      if (bm) effects.push({ type: 'BACKGROUND_BLUR', radius: parseFloat(bm[1]) });
+      const ov = s.overflow + ' ' + s.overflowX + ' ' + s.overflowY;
+      return {
+        type: 'frame',
+        name: nameFor(el),
+        x: b.x, y: b.y, w: b.w, h: b.h,
+        fills: fillsFor(s, b),
+        border: { top: side(s, 'Top'), right: side(s, 'Right'), bottom: side(s, 'Bottom'), left: side(s, 'Left') },
+        radius: [
+          radiusValue(s.borderTopLeftRadius, b.w, b.h), radiusValue(s.borderTopRightRadius, b.w, b.h),
+          radiusValue(s.borderBottomRightRadius, b.w, b.h), radiusValue(s.borderBottomLeftRadius, b.w, b.h),
+        ],
+        effects: effects,
+        opacity: parseFloat(s.opacity),
+        clip: /hidden|clip|scroll|auto/.test(ov),
+        children: [],
+      };
+    }
+
+    function hasVisual(f) {
+      const b = f.border;
+      return f.fills.length || f.effects.length || f.clip || f.opacity < 1 ||
+        b.top.w || b.right.w || b.bottom.w || b.left.w;
+    }
+
+    function nameFor(el) {
+      const tag = el.tagName.toLowerCase();
+      const label = el.getAttribute('aria-label');
+      if (label) return tag + ' · ' + label.slice(0, 40);
+      const id = el.id ? '#' + el.id : '';
+      const cls = (el.getAttribute('class') || '').trim().split(/\s+/)[0];
+      return tag + id + (cls ? '.' + cls : '');
+    }
+
+    const SVG_PROPS = ['fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray',
+      'opacity', 'fill-opacity', 'stroke-opacity', 'fill-rule', 'clip-rule', 'stop-color', 'stop-opacity'];
+
+    function serializeSvg(el, b) {
+      const clone = el.cloneNode(true);
+      const src = [el].concat(Array.from(el.querySelectorAll('*')));
+      const dst = [clone].concat(Array.from(clone.querySelectorAll('*')));
+      src.forEach(function (node, i) {
+        const d = dst[i];
+        if (!d) return;
+        const s = cs(node);
+        if (s.display === 'none') { d.setAttribute('display', 'none'); return; }
+        for (const p of SVG_PROPS) {
+          let v = s.getPropertyValue(p);
+          if (!v || v === 'normal') continue;
+          if (p === 'stroke-width') v = String(parseFloat(v) || 0);
+          const c = /^rgba\(/.test(v) ? parseColor(v) : null;
+          if (c) {
+            v = 'rgb(' + Math.round(c.r * 255) + ',' + Math.round(c.g * 255) + ',' + Math.round(c.b * 255) + ')';
+            if (c.a < 1) d.setAttribute(p === 'stop-color' ? 'stop-opacity' : p + '-opacity', String(c.a));
+          }
+          d.setAttribute(p, v);
+        }
+        d.removeAttribute('class');
+        d.removeAttribute('style');
+      });
+      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      if (!clone.getAttribute('viewBox') && el.viewBox && el.viewBox.baseVal && el.viewBox.baseVal.width) {
+        const v = el.viewBox.baseVal;
+        clone.setAttribute('viewBox', [v.x, v.y, v.width, v.height].join(' '));
+      }
+      clone.setAttribute('width', String(b.w));
+      clone.setAttribute('height', String(b.h));
+      return new XMLSerializer().serializeToString(clone);
+    }
+
+    function formControl(el, s, b, f) {
+      const tag = el.tagName.toUpperCase();
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
+        if (!f.fills.length) f.fills.push({ type: 'SOLID', color: el.checked ? { r: 0.05, g: 0.6, b: 1, a: 1 } : { r: 1, g: 1, b: 1, a: 1 } });
+        if (!f.border.top.w) { const c = { w: 1, color: { r: 0.46, g: 0.46, b: 0.46, a: 1 }, style: 'solid' }; f.border = { top: c, right: c, bottom: c, left: c }; }
+        const r = type === 'radio' ? Math.min(b.w, b.h) / 2 : 3;
+        f.radius = [r, r, r, r];
+        return;
+      }
+      if (tag === 'INPUT' && /^(hidden|range|color|file)$/.test(type)) return;
+      let text = '';
+      let st = textStyle(s);
+      if (tag === 'SELECT') {
+        const opt = el.options[el.selectedIndex];
+        text = opt ? opt.text : '';
+      } else {
+        text = el.value || '';
+        if (!text && el.placeholder) {
+          text = el.placeholder;
+          try { st = Object.assign({}, st, { color: parseColor(cs(el, '::placeholder').color) || st.color }); } catch (e) { /* ignore */ }
+        }
+        if (type === 'password' && el.value) text = '•'.repeat(el.value.length);
+      }
+      if (!text) return;
+      const c = contentBox(b, s);
+      const lh = lineHeightOf(st);
+      const multi = tag === 'TEXTAREA';
+      const align = ALIGN[s.textAlign] || 'LEFT';
+      f.children.push({
+        type: 'text', characters: text, segments: [Object.assign({ start: 0, end: text.length }, st)],
+        align: align, singleLine: !multi,
+        x: c.x, y: multi ? c.y : c.y + Math.max(0, (c.h - lh) / 2), w: c.w, h: multi ? c.h : lh,
+      });
+      if (!multi && align === 'LEFT') f.children[f.children.length - 1].singleLine = true;
+    }
+
+    function walk(el, depth) {
+      const tag = el.tagName.toUpperCase();
+      if (SKIP_TAGS.has(tag) || depth > 200) return null;
+      const s = cs(el);
+      if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' || parseFloat(s.opacity) === 0) return null;
+      const b = box(el);
+      const z = s.position !== 'static' && s.zIndex !== 'auto' ? parseInt(s.zIndex, 10) || 0 : 0;
+
+      if (tag === 'SVG') {
+        if (b.w === 0 || b.h === 0) return null;
+        return { type: 'svg', name: nameFor(el), x: b.x, y: b.y, w: b.w, h: b.h, svg: serializeSvg(el, b), opacity: parseFloat(s.opacity), _z: z };
+      }
+
+      const f = frameFor(el, s, b);
+      f._z = z;
+
+      if (tag === 'IMG') {
+        f.fills.push({ type: 'IMAGE', img: imageRef(el.currentSrc || el.src), scaleMode: s.objectFit === 'contain' || s.objectFit === 'scale-down' ? 'FIT' : 'FILL' });
+        f.clip = true;
+        if (!el.getAttribute('class') && el.alt) f.name = 'img · ' + el.alt.slice(0, 40);
+        return f;
+      }
+      if (tag === 'VIDEO') {
+        if (el.poster) f.fills.push({ type: 'IMAGE', img: imageRef(el.poster), scaleMode: 'FILL' });
+        else f.fills.push({ type: 'SOLID', color: { r: 0.08, g: 0.08, b: 0.09, a: 1 } });
+        return f;
+      }
+      if (tag === 'CANVAS') {
+        try { f.fills.push({ type: 'IMAGE', img: imageRef(el.toDataURL('image/png')), scaleMode: 'FILL' }); } catch (e) { /* tainted */ }
+        return f;
+      }
+      if (tag === 'IFRAME' || tag === 'OBJECT' || tag === 'EMBED') {
+        if (!f.fills.length) f.fills.push({ type: 'SOLID', color: { r: 0.93, g: 0.93, b: 0.94, a: 1 } });
+        f.name = tag.toLowerCase() + ' (embedded content)';
+        return f;
+      }
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        formControl(el, s, b, f);
+        return f;
+      }
+
+      const inline = inlineOnly(el);
+      if (inline.ok && inline.hasText) {
+        const t = blockText(el, s, b);
+        if (t) f.children.push(t);
+      } else {
+        for (const n of el.childNodes) {
+          let d = null;
+          if (n.nodeType === 1) d = walk(n, depth + 1);
+          else if (n.nodeType === 3 && /\S/.test(n.data)) d = looseText(n);
+          if (d) f.children.push(d);
+        }
+      }
+
+      f.children.forEach(function (c, i) { c._o = i; if (c._z == null) c._z = 0; });
+      f.children.sort(function (a, c) { return (a._z - c._z) || (a._o - c._o); });
+
+      if (opts.simplify && !hasVisual(f)) {
+        if (!f.children.length) return null;
+        if (f.children.length === 1) { const only = f.children[0]; only._z = z; return only; }
+      }
+      if ((b.w === 0 || b.h === 0) && !f.children.length) return null;
+      return f;
+    }
+
+    const html = doc.documentElement;
+    const body = doc.body;
+    const width = win.innerWidth || html.clientWidth;
+    const height = Math.max(html.scrollHeight, body ? body.scrollHeight : 0, html.clientHeight);
+    const rootBg = parseColor(cs(html).backgroundColor) || (body && parseColor(cs(body).backgroundColor)) || { r: 1, g: 1, b: 1, a: 1 };
+    const tree = {
+      type: 'frame', name: 'page', x: 0, y: 0, w: width, h: height,
+      fills: [{ type: 'SOLID', color: rootBg }], children: [],
+    };
+    if (body) {
+      const bd = walk(body, 0);
+      if (bd) tree.children.push(bd);
+    }
+    return { tree: tree, images: images };
+  }
+
+  // ---------------------------------------------------------- images
+
+  function loadImage(src) {
+    return new Promise(function (resolve, reject) {
+      const img = new Image();
+      if (!/^data:|^blob:/.test(src)) img.crossOrigin = 'anonymous';
+      const t = setTimeout(function () { reject(new Error('timeout')); }, 12000);
+      img.onload = function () { clearTimeout(t); resolve(img); };
+      img.onerror = function () { clearTimeout(t); reject(new Error('load failed')); };
+      img.src = src;
+    });
+  }
+
+  // Figma accepts PNG/JPEG/GIF; re-encode everything to PNG via canvas.
+  async function toPngBytes(src) {
+    const img = await loadImage(src);
+    let w = img.naturalWidth || 512, h = img.naturalHeight || 512;
+    const scale = Math.min(1, 4096 / Math.max(w, h));
+    w = Math.max(1, Math.round(w * scale)); h = Math.max(1, Math.round(h * scale));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(img, 0, 0, w, h);
+    const blob = await new Promise(function (r) { c.toBlob(r, 'image/png'); });
+    if (!blob) throw new Error('encode failed');
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  // ---------------------------------------------------------- pipeline
+
+  function strip(d) {
+    delete d._z; delete d._o;
+    if (d.children) d.children.forEach(strip);
+    return d;
+  }
+
+  async function convert(html, name) {
+    busy(true);
+    setBar(0.05);
+    const width = Math.max(200, Math.min(4000, parseInt($('width').value, 10) || 1440));
+    const opts = { simplify: $('simplify').checked };
+    setStatus('Rendering page at ' + width + 'px…');
+
+    const frame = await renderInFrame(rewriteRefs(html, null), width, $('scripts').checked);
+    await settle(frame);
+    setBar(0.2);
+    setStatus('Measuring layout…');
+
+    const doc = frame.contentDocument;
+    const title = (doc.title || '').trim() || name || 'HTML import';
+    const result = extract(doc, opts);
+    strip(result.tree);
+    setBar(0.3);
+
+    const images = [];
+    let failed = 0;
+    for (let i = 0; i < result.images.length; i++) {
+      setStatus('Loading images ' + (i + 1) + '/' + result.images.length + '…');
+      try { images.push(await toPngBytes(result.images[i])); }
+      catch (e) { images.push(null); failed++; }
+      setBar(0.3 + 0.3 * (i + 1) / result.images.length);
+    }
+    frame.remove();
+
+    const payload = { type: 'build', tree: result.tree, images: images, name: title + ' · ' + width };
+    window.__lastBuild = { payload: payload, imageSources: result.images, failedImages: failed };
+    if (failed) setStatus(failed + ' image(s) could not be loaded and will appear as grey boxes. Building…');
+    else setStatus('Building Figma layers…');
+
+    if (IN_FIGMA) {
+      parent.postMessage({ pluginMessage: payload }, '*');
+    } else {
+      setBar(1);
+      setStatus('Preview mode: tree is in window.__lastBuild (open this inside Figma to build layers).');
+      busy(false);
+    }
+  }
+
+  window.onmessage = function (e) {
+    const msg = e.data && e.data.pluginMessage;
+    if (!msg) return;
+    if (msg.type === 'progress') {
+      if (msg.phase) setStatus(msg.phase);
+      else setStatus('Building layers ' + msg.done + '/' + msg.total + '…');
+      setBar(0.6 + 0.4 * (msg.total ? msg.done / msg.total : 0));
+    } else if (msg.type === 'done') {
+      setBar(null);
+      setStatus('Done: ' + msg.count + ' layers created.');
+      busy(false);
+    } else if (msg.type === 'error') {
+      setBar(null);
+      setStatus('Error: ' + msg.message, true);
+      busy(false);
+    }
+  };
+
+  // For testing outside Figma.
+  window.__convertHtml = function (html, name) { htmlFile = { name: name || 'test', text: html }; return convert(html, name || 'test'); };
+
+  renderFiles();
+})();
+</script>
+</body>
+</html>
